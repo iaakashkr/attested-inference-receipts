@@ -43,6 +43,11 @@ TPM_ST_ATTEST_QUOTE = 0x8018
 
 SUPPORTED_VERSIONS = (1, 2)            # 1 = single receipt, 2 = Merkle batch
 
+# Sanity bound on a batch. Verification runs on attacker-supplied data, so
+# every loop it drives needs a ceiling. 2^24 leaves is far beyond any real
+# batch and caps the audit path at 24 hashes.
+MAX_BATCH_SIZE = 1 << 24
+
 # TPM_ALG_ID values. A TPM keeps PCRs in several parallel "banks", one per
 # hash algorithm, and a quote names which bank it covers. Most TPMs still
 # carry a SHA-1 bank for legacy reasons. A quote over SHA-1 PCRs looks
@@ -192,14 +197,40 @@ def verify(receipt: dict, trusted_key, trusted_rec, expected_pcrs=None) -> dict:
     # 1b - for a batch, tie this claim to the batch root via its audit path
     if batched:
         try:
+            n = receipt["batch_size"]
+            idx = receipt["leaf_index"]
+            raw_proof = receipt["merkle_proof"]
+
+            # Bound the work BEFORE touching the data. Verification is driven
+            # by attacker-supplied input, so an unbounded proof is a cheap
+            # denial of service. Note the ordering matters as much as the
+            # check: materialising the path first and validating afterwards
+            # still burned ~100 ms on a 200k-entry proof, because the cost
+            # was in building the list, not walking it.
+            if not isinstance(raw_proof, list):
+                raise BadReceipt("merkle_proof must be a list")
+            if not (isinstance(n, int) and not isinstance(n, bool)
+                    and 1 <= n <= MAX_BATCH_SIZE):
+                raise BadReceipt(f"batch_size {n!r} outside 1..{MAX_BATCH_SIZE}")
+            if not (isinstance(idx, int) and not isinstance(idx, bool)
+                    and 0 <= idx < n):
+                raise BadReceipt(f"leaf_index {idx!r} outside 0..{n - 1}")
+
+            # The stated batch shape fixes exactly how long the path must be.
+            # Without this, leaf_index and batch_size are decorative and a
+            # receipt can claim to be leaf 99999 of a 1-leaf batch.
+            want = merkle.proof_length(n, idx)
+            if len(raw_proof) != want:
+                raise BadReceipt(
+                    f"proof has {len(raw_proof)} hashes; leaf {idx} of {n} "
+                    f"requires exactly {want}")
+
+            proof = [(s, h) for s, h in raw_proof]
             leaf = merkle.leaf_hash(claim_bytes)
-            proof = [(s, h) for s, h in receipt["merkle_proof"]]
             claimed_root = bytes.fromhex(receipt["merkle_root"])
             inc_ok = merkle.verify_inclusion(leaf, proof, claimed_root)
             record("claim included in the batch (Merkle proof)", inc_ok,
-                   f"leaf {receipt.get('leaf_index')} of "
-                   f"{receipt.get('batch_size')}, {len(proof)} hashes"
-                   if inc_ok else
+                   f"leaf {idx} of {n}, {len(proof)} hashes" if inc_ok else
                    "audit path does not reconstruct the stated root")
             if not inc_ok:
                 return result

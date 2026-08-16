@@ -132,6 +132,22 @@ def all_proofs(leaves: List[bytes]):
     return rec(0, n)
 
 
+def proof_length(n: int, index: int) -> int:
+    """Exact audit-path length for leaf `index` of an n-leaf tree.
+
+    Lets a verifier reject a receipt whose stated batch_size and leaf_index
+    contradict the proof it actually carries, instead of treating those
+    fields as decorative metadata.
+    """
+    if not 0 <= index < n:
+        raise IndexError(f"index {index} outside batch of {n}")
+    if n == 1:
+        return 0
+    k = _split(n)
+    return 1 + (proof_length(k, index) if index < k
+                else proof_length(n - k, index - k))
+
+
 def verify_inclusion(leaf: bytes, proof: List[Tuple[str, str]],
                      expected_root: bytes) -> bool:
     """Recompute the root from one leaf and its audit path."""

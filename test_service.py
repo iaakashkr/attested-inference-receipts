@@ -196,6 +196,62 @@ def main():
           any(c["name"] == "PCR bank is SHA-256" and c["ok"]
               for c in res_bank["checks"]))
 
+    # -------------------------------------------- adversarial verifier input
+    print("\nadversarial input to the verifier:")
+    with AttestationService(MODEL, "test-v1", batch_size=4) as s:
+        for i in range(4):
+            s.record({"i": i}, {"p": 1})
+        b4 = s.flush()
+    r0 = b4[0]
+
+    # Verification is driven by attacker-supplied data, so every loop it
+    # drives needs a ceiling. A 200k-entry path already cost ~0.5s.
+    big = json.loads(json.dumps(r0))
+    big["merkle_proof"] = [["right", "00" * 32]] * 200_000
+    t0 = time.perf_counter()
+    res_big = verify(big, key, rec)
+    dt = time.perf_counter() - t0
+    check("oversized Merkle proof rejected", not res_big["ok"])
+    check(f"...and rejected quickly ({dt*1000:.0f} ms, no 200k-hash walk)",
+          dt < 0.05, f"took {dt*1000:.0f} ms")
+
+    for n, idx, why in [(1, 99999, "leaf_index beyond batch_size"),
+                        (0, 0, "batch_size zero"),
+                        (-5, 0, "negative batch_size"),
+                        (1 << 30, 0, "absurd batch_size"),
+                        (4, -1, "negative leaf_index")]:
+        lie = json.loads(json.dumps(r0))
+        lie["batch_size"], lie["leaf_index"] = n, idx
+        check(f"rejects {why}", not verify(lie, key, rec)["ok"])
+
+    # Metadata must agree with the proof, not merely accompany it.
+    short = json.loads(json.dumps(r0))
+    short["merkle_proof"] = short["merkle_proof"][:-1]
+    check("proof length inconsistent with batch shape is rejected",
+          not verify(short, key, rec)["ok"])
+
+    # --------------------------------------------------- unbounded retention
+    print("\nmemory retention:")
+    svc = AttestationService(MODEL, "test-v1", batch_size=2, max_uncollected=6)
+    raised = False
+    try:
+        for i in range(20):
+            svc.record({"i": i}, {"p": 1})
+    except MemoryError:
+        raised = True
+    check("uncollected receipts are capped, not leaked", raised)
+    check("...and the receipts are still retrievable, not lost",
+          len(svc.flush()) >= 6)
+    svc.close()
+
+    sink2 = []
+    with AttestationService(MODEL, "test-v1", batch_size=2,
+                            on_batch=sink2.extend, max_uncollected=6) as svc:
+        for i in range(20):
+            svc.record({"i": i}, {"p": 1})
+    check("with an on_batch sink nothing accumulates", len(sink2) == 20,
+          f"got {len(sink2)}")
+
     # ------------------------------------------------------------ concurrency
     print("\nconcurrency (10 threads x 20 signs, one shared TPM):")
     errors, produced = [], []

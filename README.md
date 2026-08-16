@@ -94,6 +94,23 @@ Two implementation details that are easy to get wrong, both covered by `test_mer
 
 A third one bit me during development: generating proofs by calling `inclusion_proof` per leaf is **O(n²)**, because each call recomputes subtree roots the previous call already did. Throughput *fell* from 1,144/sec at n=64 to 71/sec at n=4096. `all_proofs()` computes the root and every audit path in one O(n log n) pass; the test asserts that 4× the leaves costs under 10× the time.
 
+### Startup cost is an operational constraint
+
+The 3.4-second key creation happens once per `AttestationService`, in the
+constructor. That has a deployment consequence worth stating plainly:
+
+- ✅ **Long-lived service** — create one at startup, keep it for the process lifetime
+- ❌ **Per-request instantiation** — 3.4 s added to every request
+- ❌ **Serverless / short-lived workers** — the cold start dominates entirely
+
+This project's own test suite demonstrates it: ~18 service instances take
+roughly a minute in key creation alone, which is most of the suite's runtime.
+
+If you need attestation in a short-lived process, the key must be made
+persistent in the TPM (`TPM2_EvictControl`) rather than derived per process.
+That is out of scope here and deliberately so — it writes to TPM NV storage,
+which is a different safety conversation.
+
 ### What batching costs you
 
 - **Receipts do not exist until the batch flushes.** Latency against throughput, chosen per workload via `batch_size`. `batch_size=1` signs immediately.
@@ -164,7 +181,9 @@ The interesting engineering is in the limits, so they go here rather than in a f
 
 The quote does carry TPM-internal counters (`clock`, `resetCount`) which the signer cannot set freely. But do not lean on them: on the Intel firmware TPM this was developed against, `resetCount` comes back as ~2.7 billion rather than a plausible power-cycle count, so it is reported and not interpreted. Real freshness needs a verifier-supplied nonce, which means an interactive protocol rather than a standalone receipt.
 
-**4. Physical access breaks the hardware guarantee.** TEE.fail (Oct 2025) showed a sub-$1,000 DDR5 memory-bus interposer extracting attestation keys from Intel TDX and AMD SEV-SNP, because AES-XTS memory encryption is deterministic. Requires physical access plus root — so this holds against remote attackers and dishonest operators, not against someone with the machine in their hands.
+**4. Replays are not detected.** The same receipt verifies as many times as you present it. Each claim carries a nonce, but nothing here tracks which nonces have been seen, so a party could submit one genuine receipt repeatedly. An auditor ingesting receipts must deduplicate on `(nonce, timestamp)` themselves. Adding that means state, which means a database, which is a different project — but the gap is real and belongs here rather than left to be discovered.
+
+**5. Physical access breaks the hardware guarantee.** TEE.fail (Oct 2025) showed a sub-$1,000 DDR5 memory-bus interposer extracting attestation keys from Intel TDX and AMD SEV-SNP, because AES-XTS memory encryption is deterministic. Requires physical access plus root — so this holds against remote attackers and dishonest operators, not against someone with the machine in their hands.
 
 ### How the cloud version closes gap 2
 
@@ -230,8 +249,18 @@ Every one of these was real, and none was caught by the happy path:
 | Verifier ignored the **PCR bank** | A SHA-1 quote passed as readily as SHA-256 |
 | Verifier ignored the **PCR selection** | A quote over scratch space verified fine |
 | `b64decode` without `validate=True` | Corrupted signatures decoded to plausible bytes |
+| **Unbounded Merkle proof** accepted | 200k-entry path cost 0.5 s of verifier CPU; a 20M one would cost ~54 s |
+| `leaf_index` / `batch_size` **never validated** | A receipt could claim to be leaf 99999 of a 1-leaf batch |
+| `_done` **grew without bound** | A long-running service with no sink leaked memory |
+| `enroll.py` **silently overwrote the trust root** | Anyone who could run it made their own machine the trusted signer |
 
 The pattern is worth noting: in an audit system the dangerous failures are the *silent* ones. A crash is recoverable. A receipt that verifies but means nothing is not.
+
+Two of these are worth expanding, because the fix was not the obvious one:
+
+**Ordering matters as much as the check.** Bounding the proof length was not enough on its own. The first fix still cost ~100 ms on a 200k-entry proof, because the expense was in *materialising* the list before validating it. Validating `len()` on the raw input first brought it to 0 ms.
+
+**Never leaking is not the same as never losing.** `_done` exists so that auto-flushed receipts are never dropped. But holding them forever is its own bug. The cap raises a `MemoryError` naming the fix, and the receipts stay retrievable — the failure is loud, and nothing is lost either way.
 
 ## Requirements
 

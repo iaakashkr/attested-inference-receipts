@@ -22,16 +22,37 @@ In production this file is replaced by a certificate chain: the manufacturer's
 EK certificate vouches for the chip, and a CA certifies that the AIK lives in
 the same TPM as that certified EK. Same trust, one more link.
 
-Run:  python enroll.py
+Run:  python enroll.py            (refuses to overwrite an existing file)
+      python enroll.py --force    (deliberate re-enrollment)
 """
 import json
 import hashlib
+import os
+import sys
 from tpmlib import connect, make_aik
 
 OUT = "trusted_aik.json"
 
 
 def main():
+    force = "--force" in sys.argv
+
+    # Overwriting this file silently replaces the root of trust. Anyone who
+    # can run this script would otherwise make their own machine the trusted
+    # signer, and every previously issued receipt would start failing with no
+    # explanation. Enrollment is a deliberate act, so make it one.
+    if os.path.exists(OUT) and not force:
+        with open(OUT) as f:
+            existing = json.load(f)
+        print(f"{OUT} already exists.")
+        print(f"  enrolled fingerprint: {existing.get('fingerprint','?')[:32]}...")
+        print()
+        print("Refusing to overwrite. This file is the root of trust: replacing")
+        print("it invalidates every receipt issued under the current key.")
+        print()
+        print("If you really mean to re-enroll:  python enroll.py --force")
+        return 1
+
     tpm = connect()
     aik = make_aik(tpm)
     pub = aik.outPublic
@@ -47,6 +68,16 @@ def main():
         "tpm_name_hex": bytes(pub.getName()).hex(),
         "fingerprint": hashlib.sha256(modulus).hexdigest(),
     }
+
+    if force and os.path.exists(OUT):
+        with open(OUT) as f:
+            old = json.load(f).get("fingerprint", "")
+        if old and old != record["fingerprint"]:
+            print("WARNING: replacing a DIFFERENT key.")
+            print(f"  was: {old[:32]}...")
+            print(f"  now: {record['fingerprint'][:32]}...")
+            print("  Receipts signed under the previous key will no longer "
+                  "verify against this file.\n")
 
     with open(OUT, "w") as f:
         json.dump(record, f, indent=2)
@@ -64,7 +95,8 @@ def main():
 
     tpm.FlushContext(aik.handle)
     tpm.close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

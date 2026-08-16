@@ -93,24 +93,35 @@ class AttestationService:
     """
 
     def __init__(self, model_path: str, model_name: str = None,
-                 batch_size: int = 1, pcrs=None, on_batch=None):
+                 batch_size: int = 1, pcrs=None, on_batch=None,
+                 max_uncollected: int = 100_000):
         """
-        batch_size  sign after this many record() calls. 1 = sign immediately.
-        on_batch    optional callback(list_of_receipts), invoked on every
-                    flush. Use it to stream receipts to storage.
+        batch_size       sign after this many record() calls. 1 = immediate.
+        on_batch         optional callback(list_of_receipts), invoked on every
+                         flush. Use it to stream receipts to storage.
+        max_uncollected  cap on receipts held in memory when no on_batch sink
+                         is configured. Exceeding it raises.
 
         If on_batch is not supplied, auto-flushed receipts are held internally
         and returned by the next flush() rather than thrown away. Receipts are
         never silently dropped - losing an audit record because a queue hit a
-        threshold would be the worst possible failure for this system.
+        threshold would be the worst possible failure here.
+
+        But holding them forever is its own bug: a long-running service that
+        never flushes grows without bound. So the buffer is capped, and going
+        over it raises instead of quietly consuming memory. Supply on_batch
+        for anything long-lived - then nothing accumulates at all.
         """
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
+        if max_uncollected < 1:
+            raise ValueError("max_uncollected must be >= 1")
         self.model_path = model_path
         self.model_name = model_name or os.path.basename(model_path)
         self.batch_size = batch_size
         self.pcrs = list(pcrs) if pcrs else list(PCRS)
         self._on_batch = on_batch
+        self.max_uncollected = max_uncollected
 
         self._lock = threading.Lock()        # guards TPM + queues
         self._model_lock = threading.Lock()  # guards model_hash / _stat
@@ -226,9 +237,16 @@ class AttestationService:
             return
         if self._on_batch is not None:
             self._on_batch(receipts)
-        else:
-            with self._lock:
-                self._done.extend(receipts)
+            return
+        with self._lock:
+            self._done.extend(receipts)
+            held = len(self._done)
+        if held > self.max_uncollected:
+            raise MemoryError(
+                f"{held} signed receipts are held in memory and uncollected "
+                f"(cap {self.max_uncollected}). Call flush() to drain them, "
+                "or pass on_batch= to stream them somewhere durable. They "
+                "are still in this object - nothing has been lost.")
 
     def _sign_pending(self) -> list:
         """Sign the queued claims with one TPM operation.
