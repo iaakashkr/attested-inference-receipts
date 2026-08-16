@@ -43,6 +43,25 @@ TPM_ST_ATTEST_QUOTE = 0x8018
 
 SUPPORTED_VERSIONS = (1, 2)            # 1 = single receipt, 2 = Merkle batch
 
+# TPM_ALG_ID values. A TPM keeps PCRs in several parallel "banks", one per
+# hash algorithm, and a quote names which bank it covers. Most TPMs still
+# carry a SHA-1 bank for legacy reasons. A quote over SHA-1 PCRs looks
+# structurally identical to one over SHA-256, so the bank must be checked -
+# otherwise an attacker picks the weaker one and nothing complains.
+TPM_ALG_SHA1 = 0x0004
+TPM_ALG_SHA256 = 0x000B
+ACCEPTED_PCR_BANKS = (TPM_ALG_SHA256,)
+
+
+def b64(s: str, what: str) -> bytes:
+    """Strict base64. The default ignores characters outside the alphabet,
+    so a corrupted field would decode to plausible-looking bytes instead of
+    failing. For signed material, silently repairing input is wrong."""
+    try:
+        return base64.b64decode(s, validate=True)
+    except Exception as e:
+        raise BadReceipt(f"{what}: not valid base64 ({e})")
+
 
 class BadReceipt(Exception):
     pass
@@ -192,7 +211,7 @@ def verify(receipt: dict, trusted_key, trusted_rec, expected_pcrs=None) -> dict:
 
     # 2 - the signed bytes really are a TPM-generated quote
     try:
-        quoted = base64.b64decode(receipt["quoted_b64"])
+        quoted = b64(receipt["quoted_b64"], "quoted_b64")
         att = parse_attest(quoted)
         record("TPM_GENERATED magic + QUOTE type", True,
                f"magic={att['magic']:#010x} type={att['type']:#06x}")
@@ -213,11 +232,26 @@ def verify(receipt: dict, trusted_key, trusted_rec, expected_pcrs=None) -> dict:
            f"expected {digest.hex()[:32]}... - "
            "altered after signing")
 
-    # 3b - the quote must cover the registers policy cares about.
+    # 3b - the quote must be over an accepted PCR BANK.
+    # A TPM keeps parallel PCR banks per hash algorithm. Quoting the legacy
+    # SHA-1 bank produces a structurally identical quote, so without this
+    # check an attacker simply picks the weaker one.
+    sels = att["pcr_selections"]
+    banks = [s["hash_alg"] for s in sels]
+    bank_ok = bool(sels) and all(b in ACCEPTED_PCR_BANKS for b in banks)
+    names = {TPM_ALG_SHA1: "SHA-1", TPM_ALG_SHA256: "SHA-256"}
+    record("PCR bank is SHA-256", bank_ok,
+           "SHA-256" if bank_ok else
+           f"quote covers bank(s) {[names.get(b, hex(b)) for b in banks]}, "
+           f"only SHA-256 accepted")
+
+    # 3c - and over the registers policy cares about.
     # Without this, quoting only PCR 23 (application scratch) would pass.
     if expected_pcrs is not None:
-        got = att["pcr_selections"][0]["pcrs"] if att["pcr_selections"] else []
-        pcr_ok = sorted(got) == sorted(expected_pcrs)
+        got = sorted({p for s in sels
+                      if s["hash_alg"] in ACCEPTED_PCR_BANKS
+                      for p in s["pcrs"]})
+        pcr_ok = got == sorted(expected_pcrs)
         record("quote covers the expected PCRs", pcr_ok,
                f"{got}" if pcr_ok else
                f"quote covers {got}, policy requires {sorted(expected_pcrs)}")
@@ -226,7 +260,7 @@ def verify(receipt: dict, trusted_key, trusted_rec, expected_pcrs=None) -> dict:
 
     # 4 - signature, against the ENROLLED key
     try:
-        sig = base64.b64decode(receipt["signature_b64"])
+        sig = b64(receipt["signature_b64"], "signature_b64")
         trusted_key.verify(sig, quoted, padding.PKCS1v15(), hashes.SHA256())
         sig_ok = record("signature valid for the enrolled key", True,
                         "fingerprint " + trusted_rec["fingerprint"][:16] + "...")
@@ -237,7 +271,7 @@ def verify(receipt: dict, trusted_key, trusted_rec, expected_pcrs=None) -> dict:
         sig_ok = record("signature valid for the enrolled key", False, str(e))
 
     result["attest"] = att
-    result["ok"] = bound_ok and sig_ok and pcr_ok
+    result["ok"] = bound_ok and sig_ok and pcr_ok and bank_ok
     return result
 
 
@@ -277,8 +311,10 @@ def main():
     print()
     if res["ok"]:
         a = res["attest"]
+        sels = a["pcr_selections"]
+        pcrs = sorted({p for s in sels for p in s["pcrs"]}) if sels else []
         print("  RECEIPT IS AUTHENTIC")
-        print(f"  PCRs bound  : {a['pcr_selections'][0]['pcrs']}")
+        print(f"  PCRs bound  : {pcrs}")
         # TPM-internal counters. Reported for completeness, not relied on:
         # some firmware TPMs (Intel PTT among them) return a large or
         # randomised resetCount rather than a true power-cycle count.

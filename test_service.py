@@ -1,8 +1,10 @@
-"""
+﻿"""
 Service-level tests: batching, concurrency, canonicalisation, staleness.
 
 Needs a TPM (the signer side). Run:  python test_service.py
 """
+import base64
+import hashlib
 import json
 import os
 import threading
@@ -137,6 +139,63 @@ def main():
           "")  # hashes may coincide; the real check is that it re-stat'd
     check("hash is non-empty and 64 hex chars", len(h2) == 64)
 
+    # --------------------------------------------- failure paths / edge cases
+    print("\nfailure paths:")
+
+    # Claims must survive a TPM error. Dropping them would destroy audit
+    # records for work that really happened.
+    svc = AttestationService(MODEL, "test-v1", batch_size=100)
+    for i in range(5):
+        svc.record({"i": i}, {"p": 1})
+    good_quote = svc._quote
+    svc._quote = lambda d: (_ for _ in ()).throw(RuntimeError("TPM busy"))
+    try:
+        svc.flush()
+        check("TPM failure propagates", False, "no exception raised")
+    except RuntimeError:
+        check("TPM failure propagates", True)
+    check("queued claims survive a TPM failure", svc.pending == 5,
+          f"pending={svc.pending}, claims were lost")
+    svc._quote = good_quote
+    recovered = svc.flush()
+    check("the same claims sign successfully on retry", len(recovered) == 5,
+          f"got {len(recovered)}")
+    check("ordering preserved through the failure",
+          [r["claim"]["input_hash"] for r in recovered]
+          == [hashlib.sha256(canon({"i": i})).hexdigest() for i in range(5)])
+    svc.close()
+
+    print("\nverifier input hygiene:")
+    with AttestationService(MODEL, "test-v1", batch_size=1) as s:
+        good = s.sign({"i": 0}, {"p": 1})
+
+    junk = json.loads(json.dumps(good))
+    junk["signature_b64"] = good["signature_b64"][:20] + "!!!***" \
+        + good["signature_b64"][26:]
+    check("junk characters in base64 are rejected",
+          not verify(junk, key, rec)["ok"])
+
+    for field in ("claim", "quoted_b64", "signature_b64"):
+        missing = json.loads(json.dumps(good))
+        del missing[field]
+        check(f"missing '{field}' is rejected",
+              not verify(missing, key, rec)["ok"])
+
+    empty = json.loads(json.dumps(good))
+    empty["quoted_b64"] = ""
+    check("empty quote is rejected", not verify(empty, key, rec)["ok"])
+
+    # A quote over the legacy SHA-1 PCR bank is structurally identical.
+    print("\nPCR bank:")
+    from verifier import parse_attest
+    att = parse_attest(base64.b64decode(good["quoted_b64"]))
+    check("honest receipts quote the SHA-256 bank",
+          all(s["hash_alg"] == 0x000B for s in att["pcr_selections"]))
+    res_bank = verify(good, key, rec)
+    check("bank check runs and passes for SHA-256",
+          any(c["name"] == "PCR bank is SHA-256" and c["ok"]
+              for c in res_bank["checks"]))
+
     # ------------------------------------------------------------ concurrency
     print("\nconcurrency (10 threads x 20 signs, one shared TPM):")
     errors, produced = [], []
@@ -164,6 +223,41 @@ def main():
           len({r["claim"]["nonce"] for r in produced}) == len(produced))
     print(f"       200 signatures in {elapsed:.1f}s "
           f"({len(produced)/elapsed:.1f}/sec across 10 threads)")
+
+    # The model-hash cache is mutated on the read path (stat -> maybe rehash
+    # -> store). Under threads that is two fields updated non-atomically, so
+    # a reader could see a hash paired with the wrong stat. Hammer it while
+    # the file is being replaced underneath.
+    print("\n  model hash under concurrent rewrite:")
+    seen, errs, stop = set(), [], threading.Event()
+
+    def churn():
+        while not stop.is_set():
+            make_model()
+            time.sleep(0.005)
+
+    def reader(svc):
+        try:
+            for _ in range(15):
+                h = svc._refresh_model_hash()
+                if not (isinstance(h, str) and len(h) == 64):
+                    errs.append(f"malformed hash {h!r}")
+                seen.add(h)
+        except Exception as e:
+            errs.append(f"{type(e).__name__}: {e}")
+
+    with AttestationService(MODEL, "test-v1", batch_size=1) as svc:
+        c = threading.Thread(target=churn, daemon=True); c.start()
+        rs = [threading.Thread(target=reader, args=(svc,)) for _ in range(8)]
+        for t in rs: t.start()
+        for t in rs: t.join()
+        stop.set(); c.join(timeout=1)
+
+    check("no errors while the model file is rewritten concurrently",
+          not errs, str(errs[:2]))
+    check("every observed hash is well-formed",
+          all(isinstance(h, str) and len(h) == 64 for h in seen),
+          f"{[h for h in seen if not (isinstance(h,str) and len(h)==64)][:2]}")
 
     os.remove(MODEL)
     print()

@@ -125,19 +125,26 @@ Two things come free from that choice: the claim lives inside something only a r
 | `receipt.json` | the party being audited | no |
 | `trusted_aik.json` | enrollment, out of band | yes |
 
-Six checks, in order:
+Seven checks, in order:
 
 1. **Version** — v1 (single) or v2 (batched). Unknown versions are rejected, not guessed
 2. **Claim digest** recomputed from the receipt's own fields
 3. **Merkle inclusion** (v2 only) — the claim's leaf must reconstruct the stated root
 4. **`TPM_GENERATED` magic and QUOTE type** on the signed structure
 5. **Binding** — `extraData` inside the quote equals the claim digest, or the batch root
-6. **Signature** over the **raw** signed bytes, using the **enrolled** key
+6. **PCR bank** is SHA-256
 7. **PCR selection** matches what policy requires
+8. **Signature** over the **raw** signed bytes, using the **enrolled** key
 
-Check 4 is the one people skip. Check 6 using a key taken from the receipt is the mistake Round 4 punishes.
+Check 4 is the one people skip. Check 8 using a key taken from the receipt is the mistake Round 4 punishes.
 
-Check 7 closes a hole worth naming: without it, a signer could quote only **PCR 23** — application scratch space that says nothing about the boot state — and the receipt would still verify perfectly. Pass `expected_pcrs` and it fails. `test_service.py` asserts both directions.
+Two holes worth naming, both found by reviewing rather than by a failing test:
+
+**PCR selection.** Without check 7, a signer could quote only **PCR 23** — application scratch space that says nothing about the boot state — and the receipt would verify perfectly. Pass `expected_pcrs` and it fails.
+
+**PCR bank.** A TPM keeps parallel PCR banks, one per hash algorithm, and most still carry a legacy **SHA-1** bank. A quote over SHA-1 PCRs is structurally identical to one over SHA-256, so without check 6 an attacker simply picks the weaker one and nothing complains.
+
+Base64 fields are decoded with `validate=True`. The default silently ignores characters outside the alphabet, so a corrupted signature would decode to plausible-looking bytes rather than failing — for signed material, silently repairing input is wrong.
 
 The `TPMS_ATTEST` parser is hand-written with `struct` — a verifier that depends on the signer's library is not independent. `test_parser.py` cross-checks it field-by-field against Microsoft's TSS.Py on a real quote, and confirms it rejects corrupted magic, wrong type, truncation, and trailing bytes.
 
@@ -203,12 +210,28 @@ test_service.py  batching, concurrency, canonicalisation, PCR policy
 ```
 python test_merkle.py     29 assertions - no TPM required
 python test_parser.py     16 assertions
-python test_service.py    32 assertions
+python test_service.py    45 assertions
 ```
 
-`test_service.py` includes a 10-thread × 20-signature concurrency run asserting no TPM errors, unique nonces, and that sampled receipts verify. A lock that was never exercised is a claim, not a property.
+Concurrency is exercised, not asserted in prose: 10 threads × 20 signatures on one shared TPM, plus 8 threads hammering the model-hash cache while the file is rewritten underneath them. A lock that was never run is a claim, not a property.
 
-It also pins batch accounting across six size/threshold combinations. Two real bugs lived there: `record()` originally auto-flushed at the threshold and **discarded** the receipts, and the first fix then **double-counted** them. Both are silent data corruption in an audit system, so the exact counts are now asserted.
+### Bugs these tests exist to prevent
+
+Every one of these was real, and none was caught by the happy path:
+
+| Bug | Why it mattered |
+|---|---|
+| `record()` auto-flushed and **discarded** the receipts | Silent loss of audit records |
+| The first fix then **double-counted** them | 10 records produced 12 receipts |
+| Queued claims were **dropped when the TPM call failed** | A transient error destroyed evidence for work that really happened |
+| `json.dumps(default=str)` stringified numpy types | The same prediction hashed differently by value type |
+| Proof generation was **O(n²)** | Throughput *fell* from 1,144/sec to 71/sec as batches grew |
+| Model-hash cache mutated without a lock | Two threads could interleave hash and stat |
+| Verifier ignored the **PCR bank** | A SHA-1 quote passed as readily as SHA-256 |
+| Verifier ignored the **PCR selection** | A quote over scratch space verified fine |
+| `b64decode` without `validate=True` | Corrupted signatures decoded to plausible bytes |
+
+The pattern is worth noting: in an audit system the dangerous failures are the *silent* ones. A crash is recoverable. A receipt that verifies but means nothing is not.
 
 ## Requirements
 

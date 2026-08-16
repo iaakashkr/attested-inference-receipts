@@ -46,7 +46,14 @@ def node_hash(left: bytes, right: bytes) -> bytes:
 
 
 def _split(n: int) -> int:
-    """Largest power of two strictly less than n (RFC 6962 section 2.1)."""
+    """Largest power of two strictly less than n (RFC 6962 section 2.1).
+
+    Only meaningful for n >= 2. Guarded because a silent return of 1 for
+    n <= 1 would make the tree recursion never terminate - it would split
+    [x] into [x] and [] forever.
+    """
+    if n < 2:
+        raise ValueError(f"_split needs n >= 2, got {n}")
     k = 1
     while k << 1 < n:
         k <<= 1
@@ -54,14 +61,23 @@ def _split(n: int) -> int:
 
 
 def root(leaves: List[bytes]) -> bytes:
-    """Merkle Tree Hash of a list of already-hashed leaves."""
+    """Merkle Tree Hash of a list of already-hashed leaves.
+
+    Recurses over indices rather than slices. Slicing copies the list at
+    every level, which is O(n log n) memory traffic for no benefit; on large
+    batches that is the difference between a copy and a pointer.
+    """
     n = len(leaves)
     if n == 0:
         return hashlib.sha256(b"").digest()
-    if n == 1:
-        return leaves[0]
-    k = _split(n)
-    return node_hash(root(leaves[:k]), root(leaves[k:]))
+
+    def rec(lo, hi):
+        if hi - lo == 1:
+            return leaves[lo]
+        k = _split(hi - lo)
+        return node_hash(rec(lo, lo + k), rec(lo + k, hi))
+
+    return rec(0, n)
 
 
 def inclusion_proof(leaves: List[bytes], index: int) -> List[Tuple[str, str]]:

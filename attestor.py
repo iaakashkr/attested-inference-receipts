@@ -112,7 +112,8 @@ class AttestationService:
         self.pcrs = list(pcrs) if pcrs else list(PCRS)
         self._on_batch = on_batch
 
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()        # guards TPM + queues
+        self._model_lock = threading.Lock()  # guards model_hash / _stat
         self._pending = []            # list of (claim, canonical_bytes)
         self._done = []               # auto-flushed, awaiting collection
         self._stat = None             # (mtime, size) when we last hashed
@@ -128,26 +129,35 @@ class AttestationService:
 
     # ---------------------------------------------------------------- model
 
-    def _refresh_model_hash(self):
-        """Re-hash the model file if it changed on disk.
+    def _refresh_model_hash(self) -> str:
+        """Re-hash the model file if it changed on disk. Returns the hash.
 
         A long-lived service must not keep signing a hash it computed at
         startup - the file can be replaced underneath it. mtime+size is the
         cheap check; a full re-hash only happens when that changes.
+
+        Held under its OWN lock, not the TPM lock. Two reasons: hashing a
+        large model file should not block signing, and this mutates
+        self.model_hash and self._stat, which two threads could otherwise
+        interleave into an inconsistent pair. Returns the value rather than
+        letting callers read the attribute afterwards, so a concurrent
+        refresh cannot change it between the check and the use.
         """
-        st = os.stat(self.model_path)
-        sig = (st.st_mtime_ns, st.st_size)
-        if sig != self._stat:
-            self.model_hash = hash_file(self.model_path)
-            self._stat = sig
+        with self._model_lock:
+            st = os.stat(self.model_path)
+            sig = (st.st_mtime_ns, st.st_size)
+            if sig != self._stat:
+                self.model_hash = hash_file(self.model_path)
+                self._stat = sig
+            return self.model_hash
 
     # ---------------------------------------------------------------- claims
 
     def _make_claim(self, inputs, outputs) -> dict:
-        self._refresh_model_hash()
+        model_hash = self._refresh_model_hash()
         return {
             "model_name": self.model_name,
-            "model_hash": self.model_hash,
+            "model_hash": model_hash,
             "input_hash": sha256(canon(inputs)),
             "output_hash": sha256(canon(outputs)),
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -221,18 +231,32 @@ class AttestationService:
                 self._done.extend(receipts)
 
     def _sign_pending(self) -> list:
-        """Sign the queued claims with one TPM operation."""
+        """Sign the queued claims with one TPM operation.
+
+        If the TPM call fails the claims go BACK on the queue. An earlier
+        version detached them first and dropped them on any error, so a
+        transient TPM failure silently destroyed audit records for work that
+        really happened - the worst failure this system can have. Losing
+        throughput is recoverable; losing evidence is not.
+        """
         with self._lock:
             pending, self._pending = self._pending, []
         if not pending:
             return []
 
-        claims = [c for c, _ in pending]
-        leaves = [merkle.leaf_hash(b) for _, b in pending]
-        # One pass for the root and every audit path. Calling inclusion_proof
-        # per leaf here would be O(n^2) and collapses at a few thousand.
-        root, proofs = merkle.all_proofs(leaves)
-        quoted, sig = self._quote(root)
+        try:
+            claims = [c for c, _ in pending]
+            leaves = [merkle.leaf_hash(b) for _, b in pending]
+            # One pass for the root and every audit path. Calling
+            # inclusion_proof per leaf would be O(n^2) and collapses at a
+            # few thousand.
+            root, proofs = merkle.all_proofs(leaves)
+            quoted, sig = self._quote(root)
+        except BaseException:
+            with self._lock:
+                # Restored ahead of anything queued since, preserving order.
+                self._pending = pending + self._pending
+            raise
 
         out = []
         for i, claim in enumerate(claims):
