@@ -1,5 +1,5 @@
 """
-THE SIGNER - produce a hardware-signed receipt for a model prediction.
+THE SIGNER - hardware-signed receipts for model predictions.
 
 What a receipt binds together
 -----------------------------
@@ -9,47 +9,57 @@ What a receipt binds together
     timestamp    when the signer says it happened
     nonce        random, makes each receipt unique
 
-Those five are hashed into one claim digest, and the claim digest is handed to
-the TPM as the qualifyingData of a Quote.
-
 Why a Quote rather than a plain signature
 -----------------------------------------
 The AIK is a *restricted* key, so the TPM refuses to sign arbitrary bytes with
-it. It will only sign structures the TPM built, and it stamps every one of them
-with the TPM_GENERATED magic value. Quote is the operation that lets you attach
-your own data (as qualifyingData) to such a structure.
+it. It will only sign structures it built, each stamped with the TPM_GENERATED
+magic value. Quote is the operation that lets you attach your own data (as
+qualifyingData) to such a structure.
 
-That buys two things at once:
+Two things come free: the claim lives inside something only a real TPM can
+produce, and the same signed blob carries the machine's PCR state.
 
-  1. The claim digest is inside something only a real TPM can produce.
-  2. The same signed structure also carries the machine's PCR state, so the
-     receipt says "on a machine that booted like this" for free.
+Throughput
+----------
+Measured on an Intel firmware TPM:
 
-Use:
-    from attestor import Attestor
-    att = Attestor("model.joblib")
-    receipt = att.sign(inputs, outputs)
+    CreatePrimary (make the AIK)   ~3400 ms     <- dominates everything
+    Quote (one signature)            ~33 ms
+    SHA-256 of a claim               ~0.002 ms
+
+So the naive design - a fresh key and a fresh quote per prediction - runs at
+0.29 receipts/second. Two changes fix it:
+
+    1. Create the AIK ONCE and hold the handle       -> ~30 receipts/sec
+    2. Batch N claims into a Merkle tree, sign only
+       the root                                      -> TPM cost amortised
+
+With batching the TPM does one operation per batch regardless of size, and
+each receipt carries a log2(N)-hash inclusion proof instead of its own
+signature. See merkle.py.
+
+Usage
+-----
+    with AttestationService("model.joblib", "loan-v1", batch_size=256) as svc:
+        for row in rows:
+            svc.record(row, predict(row))       # returns a ticket
+        receipts = svc.flush()                  # one TPM signature
+
+    # or, latency over throughput:
+    with AttestationService("model.joblib", "loan-v1", batch_size=1) as svc:
+        receipt = svc.sign(inputs, outputs)     # signed immediately
 """
-import json
 import base64
 import hashlib
 import os
+import threading
 from datetime import datetime, timezone
 
+import merkle
+from canonical import canon
 from tpmlib import connect, make_aik, pcr_select
 
 PCRS = [0, 1, 4, 7]      # firmware, settings, boot loader, Secure Boot policy
-
-
-def canon(obj) -> bytes:
-    """Canonical JSON so the same value always hashes the same way.
-
-    Sorted keys, no incidental whitespace. Without this, {"a":1,"b":2} and
-    {"b":2,"a":1} would produce different hashes and verification would fail
-    for no good reason.
-    """
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
-                      default=str).encode()
 
 
 def sha256(b: bytes) -> str:
@@ -57,11 +67,11 @@ def sha256(b: bytes) -> str:
 
 
 def hash_file(path: str) -> str:
-    """Hash a file on disk, streaming so large model files are fine.
+    """Hash a file on disk, streamed so large model files are fine.
 
-    Deliberately hashes the FILE, not a re-serialisation of the loaded object.
-    Pickle output is not byte-stable across dumps, so re-serialising would give
-    a different hash every run and nothing would ever verify.
+    Hashes the FILE, not a re-serialisation of the loaded object: pickle
+    output is not byte-stable across dumps, so re-serialising would give a
+    different hash every run and nothing would ever verify.
     """
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -71,19 +81,71 @@ def hash_file(path: str) -> str:
 
 
 def claim_digest(claim: dict) -> bytes:
-    """The 32 bytes the TPM actually signs over."""
     return hashlib.sha256(canon(claim)).digest()
 
 
-class Attestor:
-    def __init__(self, model_path: str, model_name: str = None):
-        self.model_path = model_path
-        self.model_hash = hash_file(model_path)
-        self.model_name = model_name or os.path.basename(model_path)
+class AttestationService:
+    """Holds one TPM connection and one attestation key for its lifetime.
 
-    def sign(self, inputs, outputs) -> dict:
-        """Produce a signed receipt for one prediction."""
-        claim = {
+    Thread safety: every TPM call is inside a lock. TBS serialises access
+    anyway, but the lock keeps failure modes comprehensible instead of
+    surfacing as sporadic TPM errors under concurrency.
+    """
+
+    def __init__(self, model_path: str, model_name: str = None,
+                 batch_size: int = 1, pcrs=None, on_batch=None):
+        """
+        batch_size  sign after this many record() calls. 1 = sign immediately.
+        on_batch    optional callback(list_of_receipts), invoked on every
+                    flush. Use it to stream receipts to storage.
+
+        If on_batch is not supplied, auto-flushed receipts are held internally
+        and returned by the next flush() rather than thrown away. Receipts are
+        never silently dropped - losing an audit record because a queue hit a
+        threshold would be the worst possible failure for this system.
+        """
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
+        self.model_path = model_path
+        self.model_name = model_name or os.path.basename(model_path)
+        self.batch_size = batch_size
+        self.pcrs = list(pcrs) if pcrs else list(PCRS)
+        self._on_batch = on_batch
+
+        self._lock = threading.Lock()
+        self._pending = []            # list of (claim, canonical_bytes)
+        self._done = []               # auto-flushed, awaiting collection
+        self._stat = None             # (mtime, size) when we last hashed
+        self.model_hash = None
+        self._refresh_model_hash()
+
+        self._tpm = connect()
+        try:
+            self._aik = make_aik(self._tpm)
+        except Exception:
+            self._tpm.close()
+            raise
+
+    # ---------------------------------------------------------------- model
+
+    def _refresh_model_hash(self):
+        """Re-hash the model file if it changed on disk.
+
+        A long-lived service must not keep signing a hash it computed at
+        startup - the file can be replaced underneath it. mtime+size is the
+        cheap check; a full re-hash only happens when that changes.
+        """
+        st = os.stat(self.model_path)
+        sig = (st.st_mtime_ns, st.st_size)
+        if sig != self._stat:
+            self.model_hash = hash_file(self.model_path)
+            self._stat = sig
+
+    # ---------------------------------------------------------------- claims
+
+    def _make_claim(self, inputs, outputs) -> dict:
+        self._refresh_model_hash()
+        return {
             "model_name": self.model_name,
             "model_hash": self.model_hash,
             "input_hash": sha256(canon(inputs)),
@@ -92,29 +154,158 @@ class Attestor:
             "nonce": os.urandom(16).hex(),
         }
 
-        tpm = connect()
-        try:
-            aik = make_aik(tpm)
-            from src.TpmTypes import TPMS_SIG_SCHEME_RSASSA, TPM_ALG_ID
-            quote = tpm.Quote(aik.handle, claim_digest(claim),
-                              TPMS_SIG_SCHEME_RSASSA(TPM_ALG_ID.SHA256),
-                              pcr_select(PCRS))
-            receipt = {
-                "version": 1,
+    # ------------------------------------------------------------------ TPM
+
+    def _quote(self, qualifying: bytes):
+        """One TPM signature over 32 bytes of our choosing."""
+        from src.TpmTypes import TPMS_SIG_SCHEME_RSASSA, TPM_ALG_ID
+        with self._lock:
+            q = self._tpm.Quote(self._aik.handle, qualifying,
+                                TPMS_SIG_SCHEME_RSASSA(TPM_ALG_ID.SHA256),
+                                pcr_select(self.pcrs))
+        return (base64.b64encode(q.quoted.toBytes()).decode(),
+                base64.b64encode(bytes(q.signature.sig)).decode())
+
+    # -------------------------------------------------------------- signing
+
+    def sign(self, inputs, outputs) -> dict:
+        """Sign one prediction immediately. One TPM operation, ~33 ms."""
+        claim = self._make_claim(inputs, outputs)
+        quoted, sig = self._quote(claim_digest(claim))
+        return {"version": 1, "claim": claim, "quoted_b64": quoted,
+                "signature_b64": sig, "pcrs_quoted": list(self.pcrs)}
+
+    def record(self, inputs, outputs):
+        """Queue a prediction for the next batch.
+
+        Nothing is signed yet, so nothing is verifiable yet - the receipt
+        exists only after a flush. That is the throughput/latency trade.
+
+        Returns the batch's receipts if this call triggered an auto-flush,
+        otherwise None. Ignoring the return value is safe: without an
+        on_batch callback the receipts are retained and handed back by the
+        next flush().
+        """
+        claim = self._make_claim(inputs, outputs)
+        with self._lock:
+            self._pending.append((claim, canon(claim)))
+            full = len(self._pending) >= self.batch_size
+        if not full:
+            return None
+        out = self._sign_pending()
+        self._dispatch(out)
+        return out
+
+    def flush(self) -> list:
+        """Sign anything pending and return every receipt not yet collected."""
+        fresh = self._sign_pending()
+        if fresh and self._on_batch is not None:
+            self._on_batch(fresh)
+        with self._lock:
+            done, self._done = self._done, []
+        return done + fresh
+
+    def _dispatch(self, receipts):
+        """Hand off an auto-flushed batch: to the sink, or hold it.
+
+        Exactly one place decides this. An earlier version stashed receipts
+        inside the signing path AND appended them again in flush(), which
+        duplicated every auto-flushed batch.
+        """
+        if not receipts:
+            return
+        if self._on_batch is not None:
+            self._on_batch(receipts)
+        else:
+            with self._lock:
+                self._done.extend(receipts)
+
+    def _sign_pending(self) -> list:
+        """Sign the queued claims with one TPM operation."""
+        with self._lock:
+            pending, self._pending = self._pending, []
+        if not pending:
+            return []
+
+        claims = [c for c, _ in pending]
+        leaves = [merkle.leaf_hash(b) for _, b in pending]
+        # One pass for the root and every audit path. Calling inclusion_proof
+        # per leaf here would be O(n^2) and collapses at a few thousand.
+        root, proofs = merkle.all_proofs(leaves)
+        quoted, sig = self._quote(root)
+
+        out = []
+        for i, claim in enumerate(claims):
+            out.append({
+                "version": 2,
                 "claim": claim,
-                # Raw bytes exactly as the TPM produced them. The verifier
-                # checks the signature over these, never over a re-encoding.
-                "quoted_b64": base64.b64encode(quote.quoted.toBytes()).decode(),
-                "signature_b64": base64.b64encode(
-                    bytes(quote.signature.sig)).decode(),
-                "pcrs_quoted": PCRS,
-            }
-            tpm.FlushContext(aik.handle)
-            return receipt
+                "batch_size": len(claims),
+                "leaf_index": i,
+                "merkle_proof": proofs[i],
+                "merkle_root": root.hex(),
+                # shared across the whole batch - one signature, N receipts
+                "quoted_b64": quoted,
+                "signature_b64": sig,
+                "pcrs_quoted": list(self.pcrs),
+            })
+        return out
+
+    @property
+    def pending(self) -> int:
+        """Claims queued but not yet signed."""
+        with self._lock:
+            return len(self._pending)
+
+    @property
+    def uncollected(self) -> int:
+        """Signed receipts waiting to be returned by flush()."""
+        with self._lock:
+            return len(self._done)
+
+    # ------------------------------------------------------------- lifecycle
+
+    def close(self):
+        """Flush anything pending, then release the TPM handle."""
+        leftover = self.flush()
+        try:
+            if self._aik is not None:
+                self._tpm.FlushContext(self._aik.handle)
+                self._aik = None
         finally:
-            tpm.close()
+            self._tpm.close()
+        return leftover
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        # Flushing on the way out matters: without it, a crash or an early
+        # return silently discards receipts for work that really happened.
+        self._exit_receipts = self.close()
+        return False
+
+
+# Backwards-compatible single-shot wrapper, used by demo.py rounds 1-4.
+class Attestor:
+    """One receipt, one call. Opens and closes the TPM each time.
+
+    Kept because it is the clearest thing to read, but note it pays the full
+    ~3.4 s key-creation cost per call. Use AttestationService for anything
+    that signs more than a handful of receipts.
+    """
+
+    def __init__(self, model_path: str, model_name: str = None):
+        self.model_path = model_path
+        self.model_name = model_name or os.path.basename(model_path)
+        self.model_hash = hash_file(model_path)
+
+    def sign(self, inputs, outputs) -> dict:
+        with AttestationService(self.model_path, self.model_name,
+                                batch_size=1) as svc:
+            return svc.sign(inputs, outputs)
 
 
 def save(receipt: dict, path: str):
+    import json
     with open(path, "w") as f:
         json.dump(receipt, f, indent=2)

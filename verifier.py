@@ -35,8 +35,13 @@ from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives import hashes
 from cryptography.exceptions import InvalidSignature
 
+import merkle
+from canonical import canon
+
 TPM_GENERATED_VALUE = 0xFF544347       # "\xffTCG"
 TPM_ST_ATTEST_QUOTE = 0x8018
+
+SUPPORTED_VERSIONS = (1, 2)            # 1 = single receipt, 2 = Merkle batch
 
 
 class BadReceipt(Exception):
@@ -121,11 +126,6 @@ def parse_attest(buf: bytes) -> dict:
 # Verification
 # --------------------------------------------------------------------------
 
-def canon(obj) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
-                      default=str).encode()
-
-
 def load_trusted_key(path="trusted_aik.json"):
     with open(path) as f:
         rec = json.load(f)
@@ -134,23 +134,61 @@ def load_trusted_key(path="trusted_aik.json"):
     return key, rec
 
 
-def verify(receipt: dict, trusted_key, trusted_rec) -> dict:
-    """Run all five checks. Returns a result dict; never raises for a bad
-    receipt, because 'this receipt is invalid' is a normal answer."""
+def verify(receipt: dict, trusted_key, trusted_rec, expected_pcrs=None) -> dict:
+    """Check a receipt. Returns a result dict; never raises for a bad receipt,
+    because 'this receipt is invalid' is a normal answer, not an exception.
+
+    expected_pcrs: if given, the quote must cover exactly these registers.
+    Without it a signer could quote only PCR 23 - application scratch space
+    that says nothing about the boot state - and the receipt would still look
+    perfectly valid. Supply the set your policy cares about.
+    """
     result = {"checks": [], "ok": False}
 
     def record(name, ok, detail=""):
         result["checks"].append({"name": name, "ok": ok, "detail": detail})
         return ok
 
+    # 0 - version dispatch. Unknown versions are rejected rather than guessed.
+    version = receipt.get("version")
+    if version not in SUPPORTED_VERSIONS:
+        record("receipt version supported", False,
+               f"version {version!r}, this verifier understands "
+               f"{SUPPORTED_VERSIONS}")
+        return result
+    batched = version == 2
+    record("receipt version supported", True,
+           f"v{version} ({'Merkle batch' if batched else 'single'})")
+
     # 1 - recompute the claim digest from the receipt's own fields
     try:
         claim = receipt["claim"]
-        digest = hashlib.sha256(canon(claim)).digest()
+        claim_bytes = canon(claim)
+        digest = hashlib.sha256(claim_bytes).digest()
         record("claim digest recomputed", True, digest.hex()[:32] + "...")
     except Exception as e:
         record("claim digest recomputed", False, str(e))
         return result
+
+    # 1b - for a batch, tie this claim to the batch root via its audit path
+    if batched:
+        try:
+            leaf = merkle.leaf_hash(claim_bytes)
+            proof = [(s, h) for s, h in receipt["merkle_proof"]]
+            claimed_root = bytes.fromhex(receipt["merkle_root"])
+            inc_ok = merkle.verify_inclusion(leaf, proof, claimed_root)
+            record("claim included in the batch (Merkle proof)", inc_ok,
+                   f"leaf {receipt.get('leaf_index')} of "
+                   f"{receipt.get('batch_size')}, {len(proof)} hashes"
+                   if inc_ok else
+                   "audit path does not reconstruct the stated root")
+            if not inc_ok:
+                return result
+            # From here the ROOT is what must appear inside the quote.
+            digest = claimed_root
+        except Exception as e:
+            record("claim included in the batch (Merkle proof)", False, str(e))
+            return result
 
     # 2 - the signed bytes really are a TPM-generated quote
     try:
@@ -165,13 +203,26 @@ def verify(receipt: dict, trusted_key, trusted_rec) -> dict:
         record("TPM_GENERATED magic + QUOTE type", False, f"unparseable: {e}")
         return result
 
-    # 3 - the claim is the data that was bound into the quote
+    # 3 - the claim (or the batch root) is what was bound into the quote
+    label = ("batch root bound inside the quote" if batched
+             else "claim digest bound inside the quote")
     bound_ok = att["extra_data"] == digest
-    record("claim digest bound inside the quote", bound_ok,
+    record(label, bound_ok,
            "" if bound_ok else
            f"quote carries {att['extra_data'].hex()[:32]}..., "
-           f"claim hashes to {digest.hex()[:32]}... - "
-           "the claim was altered after signing")
+           f"expected {digest.hex()[:32]}... - "
+           "altered after signing")
+
+    # 3b - the quote must cover the registers policy cares about.
+    # Without this, quoting only PCR 23 (application scratch) would pass.
+    if expected_pcrs is not None:
+        got = att["pcr_selections"][0]["pcrs"] if att["pcr_selections"] else []
+        pcr_ok = sorted(got) == sorted(expected_pcrs)
+        record("quote covers the expected PCRs", pcr_ok,
+               f"{got}" if pcr_ok else
+               f"quote covers {got}, policy requires {sorted(expected_pcrs)}")
+    else:
+        pcr_ok = True
 
     # 4 - signature, against the ENROLLED key
     try:
@@ -186,7 +237,7 @@ def verify(receipt: dict, trusted_key, trusted_rec) -> dict:
         sig_ok = record("signature valid for the enrolled key", False, str(e))
 
     result["attest"] = att
-    result["ok"] = bound_ok and sig_ok
+    result["ok"] = bound_ok and sig_ok and pcr_ok
     return result
 
 

@@ -13,16 +13,17 @@ python enroll.py    # once
 python demo.py
 ```
 
-A loan model denies an application. Then three attempts to cheat:
+A loan model denies an application. Then three attempts to cheat, and a throughput run:
 
 ```
 ROUND 1  honest run                        -> AUTHENTIC, policy PASS
 ROUND 2  edit the decision afterwards      -> REJECTED  (digest mismatch)
 ROUND 3  swap the model file               -> AUTHENTIC, policy FAIL
 ROUND 4  full forgery with attacker's key  -> REJECTED  (wrong key)
+ROUND 5  512 decisions, 1 TPM signature    -> all verify, tampering still caught
 ```
 
-They fail for three genuinely different reasons, which is the interesting part.
+Rounds 2-4 fail for three genuinely different reasons, which is the interesting part.
 
 ### Round 3 is the one worth staring at
 
@@ -50,6 +51,55 @@ The attacker builds a complete forgery: correct `TPM_GENERATED` magic, correct Q
 
 Three checks pass. **A verifier that read the public key out of the receipt would accept this completely.** The only thing that catches it is comparing against a key established out of band, at enrollment.
 
+## Throughput
+
+The obvious implementation is unusably slow, and the reason is worth knowing. Measured on an Intel firmware TPM:
+
+```
+CreatePrimary (make the attestation key)   3,433 ms
+Quote (one signature)                         28 ms
+SHA-256 of a claim                         0.002 ms
+```
+
+Creating the key costs **120× more than signing with it**. A design that makes a fresh key per prediction spends 99% of its time on setup.
+
+Two changes:
+
+| Design | receipts/sec | 1M predictions |
+|---|---:|---:|
+| Naive — new key per receipt | 0.3 | 957 hours |
+| Reuse the key for the service lifetime | 29 | 9.5 hours |
+| + Merkle batch of 64 | 1,350 | 12 min |
+| + Merkle batch of 512 | 4,315 | 4 min |
+| + Merkle batch of 4096 | 8,174 | 2 min |
+
+**Reusing the key alone is 100×.** Batching takes it a further 280×.
+
+### How batching works
+
+Instead of one signature per prediction, hash N claims into a Merkle tree and sign only the **root**. Each receipt carries a log₂(N)-hash inclusion proof tying its claim to that root.
+
+```
+TPM operations per batch     1          (was N)
+proof size per receipt       log2(N) hashes
+verifier cost per receipt    log2(N) hashes + one shared signature check
+```
+
+At N=1024 that is 10 hashes per receipt instead of a 3.4-second key generation. The TPM stops being the bottleneck.
+
+Two implementation details that are easy to get wrong, both covered by `test_merkle.py`:
+
+- **Domain separation.** Leaves hash with a `0x00` prefix, internal nodes with `0x01`. Without it an internal node can be replayed as a leaf, since both are just 32 bytes.
+- **Odd node counts.** Padding by duplicating the last node makes two distinct trees share a root — the Bitcoin CVE-2012-2459 flaw. RFC 6962 splits at the largest power of two below n instead.
+
+A third one bit me during development: generating proofs by calling `inclusion_proof` per leaf is **O(n²)**, because each call recomputes subtree roots the previous call already did. Throughput *fell* from 1,144/sec at n=64 to 71/sec at n=4096. `all_proofs()` computes the root and every audit path in one O(n log n) pass; the test asserts that 4× the leaves costs under 10× the time.
+
+### What batching costs you
+
+- **Receipts do not exist until the batch flushes.** Latency against throughput, chosen per workload via `batch_size`. `batch_size=1` signs immediately.
+- **A crash before flush loses that batch.** Accepted at this scope; a production system would write claims to a durable queue first.
+- **One signature now vouches for N claims.** A dishonest signer amortises too — this raises throughput, not trustworthiness.
+
 ## How a receipt is built
 
 Five fields are hashed into one claim digest:
@@ -75,15 +125,19 @@ Two things come free from that choice: the claim lives inside something only a r
 | `receipt.json` | the party being audited | no |
 | `trusted_aik.json` | enrollment, out of band | yes |
 
-Five checks, in order:
+Six checks, in order:
 
-1. Recompute the claim digest from the receipt's own fields
-2. Parse the signed structure; require `TPM_GENERATED` magic and QUOTE type
-3. Confirm `extraData` inside the quote equals that digest
-4. Verify the RSA signature over the **raw** signed bytes with the **enrolled** key
-5. Report the bound PCR state so policy can be applied
+1. **Version** — v1 (single) or v2 (batched). Unknown versions are rejected, not guessed
+2. **Claim digest** recomputed from the receipt's own fields
+3. **Merkle inclusion** (v2 only) — the claim's leaf must reconstruct the stated root
+4. **`TPM_GENERATED` magic and QUOTE type** on the signed structure
+5. **Binding** — `extraData` inside the quote equals the claim digest, or the batch root
+6. **Signature** over the **raw** signed bytes, using the **enrolled** key
+7. **PCR selection** matches what policy requires
 
-Check 2 is the one people skip. Check 4 using a key from the receipt is the mistake Round 4 punishes.
+Check 4 is the one people skip. Check 6 using a key taken from the receipt is the mistake Round 4 punishes.
+
+Check 7 closes a hole worth naming: without it, a signer could quote only **PCR 23** — application scratch space that says nothing about the boot state — and the receipt would still verify perfectly. Pass `expected_pcrs` and it fails. `test_service.py` asserts both directions.
 
 The `TPMS_ATTEST` parser is hand-written with `struct` — a verifier that depends on the signer's library is not independent. `test_parser.py` cross-checks it field-by-field against Microsoft's TSS.Py on a real quote, and confirms it rejects corrupted magic, wrong type, truncation, and trailing bytes.
 
@@ -111,16 +165,50 @@ Under Intel TDX or AMD SEV-SNP the **whole VM** is measured, so the inference co
 
 Same five checks, wider measurement. That progression — build it on hardware you own, name the gap, show which hardware closes it — is the point of doing it this way round.
 
+## Determinism
+
+Everything here is hashed and signed, so serialisation is a correctness concern.
+
+The first version used `json.dumps(..., default=str)`. That is a catch-all which silently stringifies whatever json cannot handle:
+
+```
+np.int64(38000)      ->  "38000"     (a string, not the number)
+np.array([1.0, 2.0]) ->  "[1. 2.]"   (numpy's repr - which changes
+                                       with np.set_printoptions)
+```
+
+So the same prediction hashed differently depending on whether a value was a Python int or a numpy int, and array hashing depended on a global display setting. Silent corruption of an audit trail.
+
+`canonical.py` converts numpy properly (`.item()` / `.tolist()`) and **rejects** anything else with a `TypeError` naming the offending key. `NaN` and `Infinity` are rejected too — Python's json emits them happily, but they are not legal JSON, so a verifier in another language could not parse the bytes we signed.
+
+This is JCS-adjacent, not RFC 8785 conformant: float formatting is Python's, so producer and verifier should agree on it.
+
 ## Files
 
 ```
 enroll.py        once - writes trusted_aik.json
-attestor.py      signer: wraps a prediction, returns a signed receipt
-verifier.py      checker: no TPM, no vendor library, five checks
-test_parser.py   cross-checks the parser against TSS.Py
-demo.py          the four rounds
+attestor.py      AttestationService: persistent key, batching, thread-safe
+verifier.py      checker: no TPM, no vendor library, six checks
+canonical.py     deterministic serialisation (shared by both sides)
+merkle.py        RFC 6962 tree, inclusion proofs, O(n log n) batch proofs
 tpmlib.py        TPM plumbing (signer side only)
+demo.py          five rounds
+test_merkle.py   tree correctness and attacks (no TPM needed)
+test_parser.py   cross-checks the TPMS_ATTEST parser against TSS.Py
+test_service.py  batching, concurrency, canonicalisation, PCR policy
 ```
+
+## Tests
+
+```
+python test_merkle.py     29 assertions - no TPM required
+python test_parser.py     16 assertions
+python test_service.py    32 assertions
+```
+
+`test_service.py` includes a 10-thread × 20-signature concurrency run asserting no TPM errors, unique nonces, and that sampled receipts verify. A lock that was never exercised is a claim, not a property.
+
+It also pins batch accounting across six size/threshold combinations. Two real bugs lived there: `record()` originally auto-flushed at the threshold and **discarded** the receipts, and the first fix then **double-counted** them. Both are silent data corruption in an audit system, so the exact counts are now asserted.
 
 ## Requirements
 
