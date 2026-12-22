@@ -36,7 +36,7 @@ The receipt is **cryptographically perfect** and still fails:
 [FAIL] policy: model NAME 'loan-approval-v1' is approved but its HASH is not
 ```
 
-Cryptography answers *"did this really run?"*. Policy answers *"should it have?"*. Conflating them is how audits go wrong — a signed receipt from an unapproved model is exactly the fraud you are looking for.
+Cryptography answers *"did this really run?"*. Policy answers *"should it have?"*. Conflating them is how audits go wrong: a signed receipt from an unapproved model is exactly the fraud you are looking for.
 
 ### Round 4 is why enrollment exists
 
@@ -67,7 +67,7 @@ Two changes:
 
 | Design | receipts/sec | 1M predictions |
 |---|---:|---:|
-| Naive — new key per receipt | 0.3 | 957 hours |
+| Naive (new key per receipt) | 0.3 | 957 hours |
 | Reuse the key for the service lifetime | 29 | 9.5 hours |
 | + Merkle batch of 64 | 1,350 | 12 min |
 | + Merkle batch of 512 | 4,315 | 4 min |
@@ -90,7 +90,7 @@ At N=1024 that is 10 hashes per receipt instead of a 3.4-second key generation. 
 Two implementation details that are easy to get wrong, both covered by `test_merkle.py`:
 
 - **Domain separation.** Leaves hash with a `0x00` prefix, internal nodes with `0x01`. Without it an internal node can be replayed as a leaf, since both are just 32 bytes.
-- **Odd node counts.** Padding by duplicating the last node makes two distinct trees share a root — the Bitcoin CVE-2012-2459 flaw. RFC 6962 splits at the largest power of two below n instead.
+- **Odd node counts.** Padding by duplicating the last node makes two distinct trees share a root (the Bitcoin CVE-2012-2459 flaw). RFC 6962 splits at the largest power of two below n instead.
 
 A third one bit me during development: generating proofs by calling `inclusion_proof` per leaf is **O(n²)**, because each call recomputes subtree roots the previous call already did. Throughput *fell* from 1,144/sec at n=64 to 71/sec at n=4096. `all_proofs()` computes the root and every audit path in one O(n log n) pass; the test asserts that 4× the leaves costs under 10× the time.
 
@@ -99,23 +99,23 @@ A third one bit me during development: generating proofs by calling `inclusion_p
 The 3.4-second key creation happens once per `AttestationService`, in the
 constructor. That has a deployment consequence worth stating plainly:
 
-- ✅ **Long-lived service** — create one at startup, keep it for the process lifetime
-- ❌ **Per-request instantiation** — 3.4 s added to every request
-- ❌ **Serverless / short-lived workers** — the cold start dominates entirely
+- ✅ **Long-lived service**: create one at startup, keep it for the process lifetime
+- ❌ **Per-request instantiation**: 3.4 s added to every request
+- ❌ **Serverless / short-lived workers**: the cold start dominates entirely
 
 This project's own test suite demonstrates it: ~18 service instances take
 roughly a minute in key creation alone, which is most of the suite's runtime.
 
 If you need attestation in a short-lived process, the key must be made
 persistent in the TPM (`TPM2_EvictControl`) rather than derived per process.
-That is out of scope here and deliberately so — it writes to TPM NV storage,
+That is out of scope here and deliberately so: it writes to TPM NV storage,
 which is a different safety conversation.
 
 ### What batching costs you
 
 - **Receipts do not exist until the batch flushes.** Latency against throughput, chosen per workload via `batch_size`. `batch_size=1` signs immediately.
 - **A crash before flush loses that batch.** Accepted at this scope; a production system would write claims to a durable queue first.
-- **One signature now vouches for N claims.** A dishonest signer amortises too — this raises throughput, not trustworthiness.
+- **One signature now vouches for N claims.** A dishonest signer amortises too, so this raises throughput, not trustworthiness.
 
 ## How a receipt is built
 
@@ -129,7 +129,7 @@ model_hash ‖ input_hash ‖ output_hash ‖ timestamp ‖ nonce
         TPM2_Quote(AIK, qualifyingData = digest)
 ```
 
-**Why a Quote and not a plain signature.** The AIK is a *restricted* key — the TPM refuses to sign arbitrary bytes with it, and will only sign structures it generated itself, each stamped with the `TPM_GENERATED` magic value. `Quote` is the operation that lets you attach your own data to such a structure.
+**Why a Quote and not a plain signature.** The AIK is a *restricted* key: the TPM refuses to sign arbitrary bytes with it, and will only sign structures it generated itself, each stamped with the `TPM_GENERATED` magic value. `Quote` is the operation that lets you attach your own data to such a structure.
 
 Two things come free from that choice: the claim lives inside something only a real TPM can produce, and the same signed blob also carries the machine's PCR state.
 
@@ -144,11 +144,11 @@ Two things come free from that choice: the claim lives inside something only a r
 
 Seven checks, in order:
 
-1. **Version** — v1 (single) or v2 (batched). Unknown versions are rejected, not guessed
+1. **Version**: v1 (single) or v2 (batched). Unknown versions are rejected, not guessed
 2. **Claim digest** recomputed from the receipt's own fields
-3. **Merkle inclusion** (v2 only) — the claim's leaf must reconstruct the stated root
+3. **Merkle inclusion** (v2 only): the claim's leaf must reconstruct the stated root
 4. **`TPM_GENERATED` magic and QUOTE type** on the signed structure
-5. **Binding** — `extraData` inside the quote equals the claim digest, or the batch root
+5. **Binding**: `extraData` inside the quote equals the claim digest, or the batch root
 6. **PCR bank** is SHA-256
 7. **PCR selection** matches what policy requires
 8. **Signature** over the **raw** signed bytes, using the **enrolled** key
@@ -157,13 +157,13 @@ Check 4 is the one people skip. Check 8 using a key taken from the receipt is th
 
 Two holes worth naming, both found by reviewing rather than by a failing test:
 
-**PCR selection.** Without check 7, a signer could quote only **PCR 23** — application scratch space that says nothing about the boot state — and the receipt would verify perfectly. Pass `expected_pcrs` and it fails.
+**PCR selection.** Without check 7, a signer could quote only **PCR 23**, which is application scratch space and says nothing about the boot state, and the receipt would still verify. Pass `expected_pcrs` and it fails.
 
 **PCR bank.** A TPM keeps parallel PCR banks, one per hash algorithm, and most still carry a legacy **SHA-1** bank. A quote over SHA-1 PCRs is structurally identical to one over SHA-256, so without check 6 an attacker simply picks the weaker one and nothing complains.
 
-Base64 fields are decoded with `validate=True`. The default silently ignores characters outside the alphabet, so a corrupted signature would decode to plausible-looking bytes rather than failing — for signed material, silently repairing input is wrong.
+Base64 fields are decoded with `validate=True`. The default silently ignores characters outside the alphabet, so a corrupted signature would decode to plausible-looking bytes rather than failing. For signed material, silently repairing input is wrong.
 
-The `TPMS_ATTEST` parser is hand-written with `struct` — a verifier that depends on the signer's library is not independent. `test_parser.py` cross-checks it field-by-field against Microsoft's TSS.Py on a real quote, and confirms it rejects corrupted magic, wrong type, truncation, and trailing bytes.
+The `TPMS_ATTEST` parser is hand-written with `struct`, because a verifier that depends on the signer's library is not independent. `test_parser.py` cross-checks it field-by-field against Microsoft's TSS.Py on a real quote, and confirms it rejects corrupted magic, wrong type, truncation, and trailing bytes.
 
 ```
 python test_parser.py
@@ -181,15 +181,15 @@ The interesting engineering is in the limits, so they go here rather than in a f
 
 The quote does carry TPM-internal counters (`clock`, `resetCount`) which the signer cannot set freely. But do not lean on them: on the Intel firmware TPM this was developed against, `resetCount` comes back as ~2.7 billion rather than a plausible power-cycle count, so it is reported and not interpreted. Real freshness needs a verifier-supplied nonce, which means an interactive protocol rather than a standalone receipt.
 
-**4. Replays are not detected.** The same receipt verifies as many times as you present it. Each claim carries a nonce, but nothing here tracks which nonces have been seen, so a party could submit one genuine receipt repeatedly. An auditor ingesting receipts must deduplicate on `(nonce, timestamp)` themselves. Adding that means state, which means a database, which is a different project — but the gap is real and belongs here rather than left to be discovered.
+**4. Replays are not detected.** The same receipt verifies as many times as you present it. Each claim carries a nonce, but nothing here tracks which nonces have been seen, so a party could submit one genuine receipt repeatedly. An auditor ingesting receipts must deduplicate on `(nonce, timestamp)` themselves. Adding that means state, which means a database, which is a different project, but the gap is real and belongs here rather than left to be discovered.
 
-**5. Physical access breaks the hardware guarantee.** TEE.fail (Oct 2025) showed a sub-$1,000 DDR5 memory-bus interposer extracting attestation keys from Intel TDX and AMD SEV-SNP, because AES-XTS memory encryption is deterministic. Requires physical access plus root — so this holds against remote attackers and dishonest operators, not against someone with the machine in their hands.
+**5. Physical access breaks the hardware guarantee.** TEE.fail (Oct 2025) showed a sub-$1,000 DDR5 memory-bus interposer extracting attestation keys from Intel TDX and AMD SEV-SNP, because AES-XTS memory encryption is deterministic. Requires physical access plus root, so this holds against remote attackers and dishonest operators, not against someone with the machine in their hands.
 
 ### How the cloud version closes gap 2
 
 Under Intel TDX or AMD SEV-SNP the **whole VM** is measured, so the inference code becomes part of the attestation. The receipt then says *"this code, this model, this output"* rather than *"this model, this output, on a machine that booted this way"*.
 
-Same five checks, wider measurement. That progression — build it on hardware you own, name the gap, show which hardware closes it — is the point of doing it this way round.
+Same five checks, wider measurement. That progression (build it on hardware you own, name the gap, show which hardware closes it) is the point of doing it this way round.
 
 ## Determinism
 
@@ -205,7 +205,7 @@ np.array([1.0, 2.0]) ->  "[1. 2.]"   (numpy's repr - which changes
 
 So the same prediction hashed differently depending on whether a value was a Python int or a numpy int, and array hashing depended on a global display setting. Silent corruption of an audit trail.
 
-`canonical.py` converts numpy properly (`.item()` / `.tolist()`) and **rejects** anything else with a `TypeError` naming the offending key. `NaN` and `Infinity` are rejected too — Python's json emits them happily, but they are not legal JSON, so a verifier in another language could not parse the bytes we signed.
+`canonical.py` converts numpy properly (`.item()` / `.tolist()`) and **rejects** anything else with a `TypeError` naming the offending key. `NaN` and `Infinity` are rejected too. Python's json emits them happily, but they are not legal JSON, so a verifier in another language could not parse the bytes we signed.
 
 This is JCS-adjacent, not RFC 8785 conformant: float formatting is Python's, so producer and verifier should agree on it.
 
@@ -260,11 +260,11 @@ Two of these are worth expanding, because the fix was not the obvious one:
 
 **Ordering matters as much as the check.** Bounding the proof length was not enough on its own. The first fix still cost ~100 ms on a 200k-entry proof, because the expense was in *materialising* the list before validating it. Validating `len()` on the raw input first brought it to 0 ms.
 
-**Never leaking is not the same as never losing.** `_done` exists so that auto-flushed receipts are never dropped. But holding them forever is its own bug. The cap raises a `MemoryError` naming the fix, and the receipts stay retrievable — the failure is loud, and nothing is lost either way.
+**Never leaking is not the same as never losing.** `_done` exists so that auto-flushed receipts are never dropped. But holding them forever is its own bug. The cap raises a `MemoryError` naming the fix, and the receipts stay retrievable. The failure is loud, and nothing is lost either way.
 
 ## Requirements
 
-- A TPM 2.0 — check with `tpmtool getdeviceinformation` → `Ready For Attestation: True`
+- A TPM 2.0: check with `tpmtool getdeviceinformation` → `Ready For Attestation: True`
   (only the *signer* needs one; verification runs anywhere)
 - Python 3.8+
 - `pip install cryptography scikit-learn numpy joblib`
@@ -288,8 +288,8 @@ All TPM operations are read-only or use transient objects flushed on exit. Nothi
 
 ## Background
 
-Built on the four primitives from [tee-attestation-101](https://github.com/iaakashkr/tee-attestation-101) — measurement, root of trust, attestation, and sealed key release, each demonstrated on real TPM hardware.
+Built on the four primitives from [tee-attestation-101](https://github.com/iaakashkr/tee-attestation-101): measurement, root of trust, attestation, and sealed key release, each demonstrated on real TPM hardware.
 
 ---
 
-*Built by [Akash Kumar](https://github.com/iaakashkr) — Data Scientist, Bengaluru*
+*Built by [Akash Kumar](https://github.com/iaakashkr) · AI engineer, Bengaluru*
